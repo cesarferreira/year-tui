@@ -17,6 +17,8 @@
     &nbsp;·&nbsp;
     <a href="#development">Development</a>
   </p>
+
+  <img alt="year screenshot: 365 day cells filling up across the four seasons" src="assets/screenshot.png" width="900">
 </div>
 
 ---
