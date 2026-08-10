@@ -10,7 +10,16 @@ use crate::calendar::{MILESTONE_ORDER, MONTHS, SEASONS, Season, Year};
 use crate::theme;
 
 pub const MIN_WIDTH: u16 = 64;
-pub const MIN_HEIGHT: u16 = 26;
+pub const MIN_HEIGHT: u16 = 28;
+
+/// Season decorations, names, the rule under them, and the month row.
+const HEAD_H: u16 = 4;
+/// A blank line, the column headings, and four lines of detail.
+const STATS_H: u16 = 6;
+/// The panel's border and the padding inside it, both axes.
+const CHROME: u16 = 4;
+/// Padding, header, padding above the panel; padding and footer below it.
+const OUTER_H: u16 = 5;
 
 const QUOTES: &[&str] = &[
     "Every day is a step forward.",
@@ -40,18 +49,30 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         return;
     }
 
+    // Every day is the same size, so the panel is sized to the grid rather than
+    // the grid stretched to the window. Surplus space becomes margin.
+    let metrics = Metrics::fit(area.width, area.height, app.year.cols as u16);
+    let panel_h = metrics.panel_h();
+    let body = Rect {
+        x: area.x + (area.width - metrics.panel_w()) / 2,
+        // Sit a little above centre — a block pinned dead-centre reads as adrift.
+        y: area.y + area.height.saturating_sub(panel_h + OUTER_H) / 3,
+        width: metrics.panel_w(),
+        height: panel_h + OUTER_H,
+    };
+
     let rows = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(1), // header
         Constraint::Length(1),
-        Constraint::Min(10), // panel
+        Constraint::Length(panel_h),
         Constraint::Length(1),
         Constraint::Length(1), // footer
     ])
-    .split(area);
+    .split(body);
 
     header(f, rows[1], app);
-    panel(f, rows[3], app);
+    panel(f, rows[3], app, metrics);
     footer(f, rows[5], app);
 }
 
@@ -60,6 +81,169 @@ fn centered_row(area: Rect) -> Rect {
         y: area.y + area.height / 2,
         height: 1,
         ..area
+    }
+}
+
+// ---------------------------------------------------------------- metrics
+
+/// Uniform day size.
+///
+/// Vertical measurements are in *half lines*: the grid is rendered with
+/// upper-half-block glyphs, which doubles the vertical resolution. Without that,
+/// the thinnest possible horizontal gridline would be a whole character cell —
+/// twice the width of the gutter between columns — and the grid would read as
+/// stripes instead of squares.
+#[derive(Copy, Clone)]
+struct Metrics {
+    cols: u16,
+    /// Characters per column: the day, plus its gutter.
+    pitch_x: u16,
+    cell_w: u16,
+    /// Half lines per row: the day, plus its gutter.
+    pitch_yh: u16,
+    cell_hh: u16,
+}
+
+impl Metrics {
+    /// Largest uniform day that fits both axes.
+    fn fit(area_w: u16, area_h: u16, cols: u16) -> Self {
+        let budget = area_h.saturating_sub(OUTER_H + CHROME + HEAD_H + 1 + 1 + STATS_H);
+        let mut pitch_x = ((area_w.saturating_sub(CHROME)) / cols).clamp(1, 4);
+        loop {
+            let m = Self::new(pitch_x, cols);
+            if pitch_x == 1 || m.lines() <= budget {
+                return m;
+            }
+            pitch_x -= 1;
+        }
+    }
+
+    fn new(pitch_x: u16, cols: u16) -> Self {
+        // Below two characters per column there's nothing left for a gutter.
+        let cell_w = if pitch_x == 1 { 1 } else { pitch_x - 1 };
+        // A character is about twice as tall as it is wide, so a half line is
+        // about as tall as a character is wide: square days want cell_hh == cell_w.
+        let cell_hh = cell_w;
+        Self {
+            cols,
+            pitch_x,
+            cell_w,
+            pitch_yh: cell_hh + 1,
+            cell_hh,
+        }
+    }
+
+    fn grid_w(&self) -> u16 {
+        self.cols * self.pitch_x - (self.pitch_x - self.cell_w)
+    }
+
+    fn half_rows(&self) -> u16 {
+        7 * self.pitch_yh
+    }
+
+    fn lines(&self) -> u16 {
+        self.half_rows().div_ceil(2)
+    }
+
+    fn panel_w(&self) -> u16 {
+        self.grid_w() + CHROME
+    }
+
+    fn panel_h(&self) -> u16 {
+        HEAD_H + 1 + self.lines() + 1 + STATS_H + CHROME
+    }
+}
+
+/// Metrics anchored at a screen position.
+struct Grid {
+    m: Metrics,
+    x0: u16,
+    y0: u16,
+}
+
+impl Grid {
+    fn col_x(&self, col: u16) -> u16 {
+        self.x0 + col * self.m.pitch_x
+    }
+
+    /// Inclusive right edge of a column's day.
+    fn col_r(&self, col: u16) -> u16 {
+        self.col_x(col) + self.m.cell_w - 1
+    }
+
+    /// Inclusive screen span of a column range.
+    fn span(&self, c0: u16, c1: u16) -> (u16, u16) {
+        (self.col_x(c0), self.col_r(c1))
+    }
+}
+
+// ---------------------------------------------------------------- half-line canvas
+
+/// A colour buffer at half-line vertical resolution, plus glyphs laid over it.
+///
+/// On blit, each pair of half lines collapses into one character: `▀` carries
+/// the upper half as its foreground and the lower half as its background, so a
+/// day can end half way down a character cell.
+struct Canvas {
+    w: u16,
+    h: u16,
+    color: Vec<Color>,
+    mark: Vec<Option<(char, Color)>>,
+}
+
+impl Canvas {
+    fn new(w: u16, h: u16) -> Self {
+        let n = w as usize * h as usize;
+        Self {
+            w,
+            h,
+            color: vec![theme::BG; n],
+            mark: vec![None; n],
+        }
+    }
+
+    fn idx(&self, x: u16, y: u16) -> Option<usize> {
+        (x < self.w && y < self.h).then(|| y as usize * self.w as usize + x as usize)
+    }
+
+    fn get(&self, x: u16, y: u16) -> Color {
+        self.idx(x, y).map_or(theme::BG, |i| self.color[i])
+    }
+
+    /// Inclusive rectangle fill.
+    fn fill(&mut self, x0: u16, x1: u16, y0: u16, y1: u16, color: Color) {
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                if let Some(i) = self.idx(x, y) {
+                    self.color[i] = color;
+                }
+            }
+        }
+    }
+
+    fn mark(&mut self, x: u16, y: u16, glyph: char, color: Color) {
+        if let Some(i) = self.idx(x, y) {
+            self.mark[i] = Some((glyph, color));
+        }
+    }
+
+    fn blit(&self, buf: &mut Buffer, ox: u16, oy: u16) {
+        for line in 0..self.h.div_ceil(2) {
+            let (ty, by) = (line * 2, line * 2 + 1);
+            for x in 0..self.w {
+                let (top, bottom) = (self.get(x, ty), self.get(x, by));
+                let over = self
+                    .idx(x, ty)
+                    .and_then(|i| self.mark[i])
+                    .map(|m| (m, bottom))
+                    .or_else(|| self.idx(x, by).and_then(|i| self.mark[i]).map(|m| (m, top)));
+                match over {
+                    Some(((glyph, fg), bg)) => put(buf, ox + x, oy + line, glyph, fg, bg),
+                    None if top == bottom => put(buf, ox + x, oy + line, ' ', top, top),
+                    None => put(buf, ox + x, oy + line, '▀', top, bottom),
+                }
+            }
+        }
     }
 }
 
@@ -80,8 +264,8 @@ fn header(f: &mut Frame, area: Rect, app: &App) {
         n => format!("{n} days left"),
     };
 
-    let x0 = area.x + 2;
-    let x1 = area.x + area.width.saturating_sub(2);
+    let x0 = area.x + 1;
+    let x1 = area.x + area.width.saturating_sub(1);
     let y = area.y;
     let buf = f.buffer_mut();
 
@@ -98,15 +282,7 @@ fn header(f: &mut Frame, area: Rect, app: &App) {
     };
     let avail = right_x.saturating_sub(x + 2);
     if avail > 4 {
-        let width = avail.min(64);
-        bar(
-            buf,
-            x + (avail - width) / 2,
-            y,
-            width,
-            year.ratio(),
-            bar_color,
-        );
+        bar(buf, x, y, avail, year.ratio(), bar_color);
     }
     let right_style = if year.remaining() == 0 {
         Style::new().fg(theme::GREEN)
@@ -136,37 +312,7 @@ fn bar(buf: &mut Buffer, x: u16, y: u16, width: u16, ratio: f64, color: Color) {
 
 // ---------------------------------------------------------------- panel
 
-/// Where every cell of the grid lands on screen.
-struct Geom {
-    x0: u16,
-    y0: u16,
-    cw: u16,
-    gx: u16,
-    ch: u16,
-    gy: u16,
-    cols: u16,
-}
-
-impl Geom {
-    fn x(&self, col: u16) -> u16 {
-        self.x0 + col * (self.cw + self.gx)
-    }
-    fn y(&self, row: u16) -> u16 {
-        self.y0 + row * (self.ch + self.gy)
-    }
-    fn width(&self) -> u16 {
-        self.cols * (self.cw + self.gx) - self.gx
-    }
-    fn height(&self) -> u16 {
-        7 * (self.ch + self.gy) - self.gy
-    }
-    /// Inclusive screen span of a column range.
-    fn span(&self, c0: u16, c1: u16) -> (u16, u16) {
-        (self.x(c0), self.x(c1) + self.cw - 1)
-    }
-}
-
-fn panel(f: &mut Frame, area: Rect, app: &mut App) {
+fn panel(f: &mut Frame, area: Rect, app: &mut App, m: Metrics) {
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(theme::BORDER));
@@ -179,90 +325,46 @@ fn panel(f: &mut Frame, area: Rect, app: &mut App) {
         width: bounds.width.saturating_sub(2),
         height: bounds.height.saturating_sub(2),
     };
-
-    let cols = app.year.cols as u16;
-    if inner.width < cols || inner.height < 17 {
+    if inner.width < m.grid_w() || inner.height < HEAD_H + 1 + m.lines() + 1 + STATS_H {
         return;
     }
 
-    // Give up the decoration line, then the breathing room, before the grid.
-    let stats_h = 6u16;
-    let mut head_h = 4u16;
-    let mut gap = 1u16;
-    let mut grid_h = inner.height.saturating_sub(head_h + gap + 1 + stats_h);
-    if grid_h < 7 {
-        head_h = 3;
-        grid_h = inner.height.saturating_sub(head_h + gap + 1 + stats_h);
-    }
-    if grid_h < 7 {
-        gap = 0;
-        grid_h = inner.height.saturating_sub(head_h + gap + 1 + stats_h);
-    }
-    if grid_h < 7 {
-        return;
-    }
-
-    let (cw, gx) = if inner.width >= cols * 4 {
-        (3, 1)
-    } else if inner.width >= cols * 3 {
-        (2, 1)
-    } else if inner.width >= cols * 2 {
-        (1, 1)
-    } else {
-        (1, 0)
-    };
-    let (ch, gy) = if grid_h >= 20 {
-        (2, 1)
-    } else if grid_h >= 14 {
-        (2, 0)
-    } else if grid_h >= 13 {
-        (1, 1)
-    } else {
-        (1, 0)
-    };
-
-    // Centre the grid and its ground line in whatever vertical slack is left.
-    let grid_w = cols * (cw + gx) - gx;
-    let used_h = 7 * (ch + gy) - gy + 1;
-    let slack = (grid_h + 1).saturating_sub(used_h);
-    let geom = Geom {
-        x0: inner.x + (inner.width - grid_w) / 2,
-        y0: inner.y + head_h + gap + slack / 2,
-        cw,
-        gx,
-        ch,
-        gy,
-        cols,
+    let g = Grid {
+        m,
+        x0: inner.x,
+        y0: inner.y + HEAD_H + 1,
     };
 
     // Particles live in grid space, so they need the geometry to exist first.
     if app.step || app.field.particles.is_empty() {
-        let target = ((grid_w as usize * geom.height() as usize) / 90).clamp(8, 90);
+        let target = ((m.grid_w() as usize * m.lines() as usize) / 90).clamp(8, 120);
         let App { year, field, .. } = &mut *app;
         let filled = year.filled_cols();
         field.step(filled, 7, target, &|c| year.season_of_col(c));
     }
 
-    let frame = app.frame;
-    let animating = app.animating();
-    let buf = f.buffer_mut();
+    let mut canvas = Canvas::new(m.grid_w(), m.half_rows());
+    cells(&mut canvas, &app.year, m, app.frame, app.animating());
+    particles(&mut canvas, app, m);
 
-    seasons(buf, &app.year, &geom, inner, head_h, frame);
-    months(buf, &app.year, &geom, inner.y + head_h - 1);
-    cells(buf, &app.year, &geom, frame, animating);
-    ground(buf, &app.year, &geom);
-    particles(buf, app, &geom);
+    let frame = app.frame;
+    let buf = f.buffer_mut();
+    canvas.blit(buf, g.x0, g.y0);
+
+    seasons(buf, &app.year, &g, inner.y, frame);
+    months(buf, &app.year, &g, inner.y + HEAD_H - 1);
+    ground(buf, &canvas, &app.year, &g);
 
     let stats_area = Rect {
         x: inner.x,
-        y: inner.y + inner.height - stats_h,
+        y: inner.y + inner.height - STATS_H,
         width: inner.width,
-        height: stats_h,
+        height: STATS_H,
     };
     stats(buf, &app.year, stats_area);
 }
 
-fn cells(buf: &mut Buffer, year: &Year, g: &Geom, frame: u64, animating: bool) {
+fn cells(canvas: &mut Canvas, year: &Year, m: Metrics, frame: u64, animating: bool) {
     for ordinal in 1..=year.days {
         let (col, row) = year.pos(ordinal);
         let color = if ordinal <= year.elapsed {
@@ -271,7 +373,7 @@ fn cells(buf: &mut Buffer, year: &Year, g: &Geom, frame: u64, animating: bool) {
         } else {
             theme::FUTURE
         };
-        block(buf, g.x(col as u16), g.y(row as u16), g.cw, g.ch, color);
+        day_rect(canvas, m, col as u16, row as u16, color);
     }
 
     if !year.is_current {
@@ -287,57 +389,67 @@ fn cells(buf: &mut Buffer, year: &Year, g: &Geom, frame: u64, animating: bool) {
         26.0
     };
     let color = theme::cell(season, year.season_phase(ordinal), pulse as i16);
-    let (x, y) = (g.x(col as u16), g.y(row as u16));
-    block(buf, x, y, g.cw, g.ch, color);
-    if g.cw >= 2 {
-        put(buf, x + g.cw / 2, y + g.ch / 2, '◆', theme::TEXT, color);
+    let (col, row) = (col as u16, row as u16);
+    day_rect(canvas, m, col, row, color);
+    if m.cell_w >= 2 {
+        let x = col * m.pitch_x + m.cell_w / 2;
+        let y = row * m.pitch_yh + m.cell_hh / 2;
+        canvas.mark(x, y, '◆', theme::TEXT);
     }
 }
 
-fn ground(buf: &mut Buffer, year: &Year, g: &Geom) {
-    let filled = year.filled_cols() as u16;
-    if filled == 0 {
-        return;
-    }
-    let y = g.y0 + g.height();
-    let span = (filled * (g.cw + g.gx)).min(g.width());
-    for dx in 0..span {
-        let col = dx / (g.cw + g.gx);
-        let (color, glyphs) = theme::ground(year.season_of_col(col as u32));
-        let h = (dx as u32).wrapping_mul(2_654_435_761) ^ (col as u32).wrapping_mul(40_503);
-        let glyph = glyphs[(h >> 11) as usize % glyphs.len()];
-        put(buf, g.x0 + dx, y, glyph, color, theme::BG);
-    }
+fn day_rect(canvas: &mut Canvas, m: Metrics, col: u16, row: u16, color: Color) {
+    let x = col * m.pitch_x;
+    let y = row * m.pitch_yh;
+    canvas.fill(x, x + m.cell_w - 1, y, y + m.cell_hh - 1, color);
 }
 
-fn particles(buf: &mut Buffer, app: &App, g: &Geom) {
-    let (x_lo, y_lo) = (g.x0, g.y0);
-    let (x_hi, y_hi) = (g.x0 + g.width(), g.y0 + g.height());
+fn particles(canvas: &mut Canvas, app: &App, m: Metrics) {
     for p in &app.field.particles {
         if !app.field.visible(p) {
             continue;
         }
-        let fx = x_lo as f32 + p.x * (g.cw + g.gx) as f32;
-        let fy = y_lo as f32 + p.y * (g.ch + g.gy) as f32;
-        if fx < x_lo as f32 || fy < y_lo as f32 {
+        let fx = p.x * m.pitch_x as f32;
+        let fy = p.y * m.pitch_yh as f32;
+        if fx < 0.0 || fy < 0.0 {
             continue;
         }
         let (x, y) = (fx as u16, fy as u16);
-        if x >= x_hi || y >= y_hi {
+        // Only settle on a day, never in the gutter between them.
+        if canvas.get(x, y) == theme::BG {
             continue;
         }
-        // Keep the day's colour underneath; only the glyph is ours.
-        if let Some(cell) = buf.cell_mut((x, y)) {
-            cell.set_char(p.glyph);
-            cell.set_fg(p.color);
-        }
+        canvas.mark(x, y, p.glyph, p.color);
     }
 }
 
-fn seasons(buf: &mut Buffer, year: &Year, g: &Geom, inner: Rect, head_h: u16, frame: u64) {
-    let deco_y = if head_h == 4 { Some(inner.y) } else { None };
-    let name_y = inner.y + head_h - 3;
-    let rule_y = inner.y + head_h - 2;
+/// Snow, grass, sand and leaf litter along the floor of the lived part of the
+/// year, each stretch keeping the colour of the days above it.
+fn ground(buf: &mut Buffer, canvas: &Canvas, year: &Year, g: &Grid) {
+    let filled = year.filled_cols() as u16;
+    if filled == 0 {
+        return;
+    }
+    let m = g.m;
+    let y = g.y0 + m.lines();
+    let last_row = 6 * m.pitch_yh;
+    let end = filled.min(m.cols) * m.pitch_x;
+    for dx in 0..end.min(m.grid_w()) {
+        let col = dx / m.pitch_x;
+        let (color, glyphs) = theme::ground(year.season_of_col(col as u32));
+        let h = (dx as u32).wrapping_mul(2_654_435_761) ^ (col as u32).wrapping_mul(40_503);
+        let glyph = glyphs[(h >> 11) as usize % glyphs.len()];
+        // Sample at the column's left edge, not at `dx`, so the strip runs
+        // unbroken across the gutters instead of gapping at every one.
+        let bg = canvas.get(col * m.pitch_x, last_row);
+        put(buf, g.x0 + dx, y, glyph, color, bg);
+    }
+}
+
+fn seasons(buf: &mut Buffer, year: &Year, g: &Grid, top: u16, frame: u64) {
+    let deco_y = top;
+    let name_y = top + 1;
+    let rule_y = top + 2;
     let current = year
         .is_current
         .then(|| Season::from_month(year.today.month()));
@@ -367,22 +479,26 @@ fn seasons(buf: &mut Buffer, year: &Year, g: &Geom, inner: Rect, head_h: u16, fr
         };
         centered(buf, sx, ex, name_y, &label, style);
 
-        if let Some(y) = deco_y {
-            let sparkles = ['·', '✦', '✧', '⋅', '∙'];
-            let width = ex - sx + 1;
-            let count = (width / 10).clamp(2, 6);
-            for k in 0..count {
-                let x = sx + (width * (2 * k + 1)) / (2 * count);
-                let idx = (k as u64 + frame / 7 + i as u64) as usize % sparkles.len();
-                let bright = (k as u64 + frame / 5) % 3 == 0;
-                let color = shade(base, if bright { 0.95 } else { 0.5 });
-                put(buf, x, y, sparkles[idx], color, theme::BG);
+        let glyphs = theme::particle_glyphs(season);
+        let width = ex - sx + 1;
+        let count = (width / 9).clamp(3, 9);
+        let mid = (sx + ex) / 2;
+        for k in 0..count {
+            let x = sx + (width * (2 * k + 1)) / (2 * count);
+            if x.abs_diff(mid) < 2 {
+                continue; // leave room for the emblem
             }
+            let idx = (k as u64 + frame / 7 + i as u64) as usize % glyphs.len();
+            let bright = (k as u64 + frame / 5) % 3 == 0;
+            let color = shade(base, if bright { 0.95 } else { 0.5 });
+            put(buf, x, deco_y, glyphs[idx], color, theme::BG);
         }
+        // The season's own emblem, centred above its name.
+        put(buf, mid, deco_y, season.glyph(), base, theme::BG);
     }
 }
 
-fn months(buf: &mut Buffer, year: &Year, g: &Geom, y: u16) {
+fn months(buf: &mut Buffer, year: &Year, g: &Grid, y: u16) {
     let current = year.is_current.then(|| year.today.month());
     for (i, name) in MONTHS.iter().enumerate() {
         let month = i as u32 + 1;
@@ -477,7 +593,9 @@ fn today_lines(year: &Year, width: u16) -> Vec<(String, Style)> {
     vec![
         (
             fit(width, today.format("%a, %b %-d, %Y").to_string(), || {
-                today.format("%b %-d, %Y").to_string()
+                fit(width, today.format("%b %-d, %Y").to_string(), || {
+                    today.format("%b %-d").to_string()
+                })
             }),
             Style::new().fg(theme::TEXT),
         ),
@@ -594,7 +712,7 @@ fn footer(f: &mut Frame, area: Rect, app: &App) {
     } else {
         "space pause · ←/→ year · q quit"
     };
-    let hint_x = area.x + area.width.saturating_sub(width_of(hint) + 2);
+    let hint_x = area.x + area.width.saturating_sub(width_of(hint) + 1);
     if app.hints && hint_x > x + total + 2 {
         buf.set_string(
             hint_x,
@@ -612,19 +730,7 @@ fn put(buf: &mut Buffer, x: u16, y: u16, glyph: char, fg: Color, bg: Color) {
         cell.set_char(glyph);
         cell.set_fg(fg);
         cell.set_bg(bg);
-    }
-}
-
-fn block(buf: &mut Buffer, x: u16, y: u16, w: u16, h: u16, color: Color) {
-    for dy in 0..h {
-        for dx in 0..w {
-            if let Some(cell) = buf.cell_mut((x + dx, y + dy)) {
-                cell.set_char(' ');
-                cell.set_bg(color);
-                cell.set_fg(color);
-                cell.modifier = Modifier::empty();
-            }
-        }
+        cell.modifier = Modifier::empty();
     }
 }
 
